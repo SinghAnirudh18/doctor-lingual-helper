@@ -8,7 +8,7 @@ const cookieParser = require('cookie-parser');
 const doctorSignup = require('./routes/doctorsignup');
 const appointment = require('./routes/appointment');
 const ChatMessage = require('./models/ChatMessage');
-
+const { ElevenLabsClient } = require("@elevenlabs/elevenlabs-js");
 const {GoogleGenerativeAI} = require('@google/generative-ai')
 // Google Translate API
 const { translate } = require('@vitalets/google-translate-api');
@@ -28,8 +28,208 @@ app.use(express.json());
 app.use(login);
 app.use(doctorSignup);
 app.use(appointment);
+const multer = require("multer");
+const fs = require("fs");
+const FormData = require("form-data");
+const OpenAI = require("openai");
+
+const upload = multer({ dest: "uploads/" });
+
+// === OpenAI setup ===
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY || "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"
+});
+
+// === AssemblyAI setup ===
+const { AssemblyAI } = require('assemblyai');
+const assemblyai = new AssemblyAI({
+  apiKey: process.env.ASSEMBLYAI_API_KEY || 'f8c16c47a15d452882b0558eba9d46d1'
+});
+
+// === 11 Labs STT endpoint ===
+const ffmpeg = require("fluent-ffmpeg");
+const ffmpegPath = require("@ffmpeg-installer/ffmpeg").path;
+ffmpeg.setFfmpegPath(ffmpegPath);
+
+// 11 Labs STT endpoint
+const elevenlabs = new ElevenLabsClient({
+  apiKey: process.env.ELEVENLABS_API_KEY || 'sk_64ae4be783f231868d116e8a14af6dd561429320e607383c'
+});
+
+// AssemblyAI STT endpoint - Primary STT service
+app.post("/api/stt", upload.single("audio"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "No audio file uploaded" });
+    }
+    
+    const inputPath = req.file.path;
+    const outputPath = inputPath + ".wav";
+
+    console.log("Processing audio file for AssemblyAI:", inputPath);
+
+    // Convert webm -> wav for better compatibility
+    await new Promise((resolve, reject) => {
+      ffmpeg(inputPath)
+        .toFormat("wav")
+        .audioCodec('pcm_s16le')
+        .audioFrequency(16000) // AssemblyAI works well with 16kHz
+        .on("end", () => {
+          console.log("Audio conversion completed");
+          resolve();
+        })
+        .on("error", (err) => {
+          console.error("FFmpeg conversion error:", err);
+          reject(err);
+        })
+        .save(outputPath);
+    });
+
+    if (!fs.existsSync(outputPath)) {
+      throw new Error("Audio conversion failed - output file not created");
+    }
+
+    console.log("Starting AssemblyAI transcription...");
+
+    // Transcribe with AssemblyAI
+    const audioData = fs.readFileSync(outputPath);
+    
+    const config = {
+      audio: audioData,
+      language_code: 'en' // You can change this based on user language
+    };
+
+    const transcript = await assemblyai.transcripts.transcribe(config);
+    
+    console.log("AssemblyAI transcription completed:", transcript.text);
+
+    // Clean up files
+    try {
+      if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+      if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
+    } catch (cleanupErr) {
+      console.warn("Cleanup error:", cleanupErr);
+    }
+
+    res.json({ 
+      text: transcript.text || "",
+      language: transcript.language_code || 'en',
+      duration: transcript.audio_duration || 0,
+      confidence: transcript.confidence || 0.9
+    });
+  } catch (err) {
+    console.error("AssemblyAI STT error:", err);
+    
+    // Try fallback to Whisper
+    try {
+      console.log("AssemblyAI failed, trying Whisper fallback...");
+      if (req.file && fs.existsSync(req.file.path)) {
+        const whisperResult = await transcribeWithWhisper(req.file.path);
+        
+        // Clean up files
+        try {
+          if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+          if (req.file && fs.existsSync(req.file.path + ".wav")) fs.unlinkSync(req.file.path + ".wav");
+        } catch (cleanupErr) {
+          console.warn("Cleanup error:", cleanupErr);
+        }
+        
+        return res.json(whisperResult);
+      }
+    } catch (fallbackErr) {
+      console.error("Whisper fallback also failed:", fallbackErr);
+    }
+    
+    // Clean up files on error
+    try {
+      if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      if (req.file && fs.existsSync(req.file.path + ".wav")) fs.unlinkSync(req.file.path + ".wav");
+    } catch (cleanupErr) {
+      console.warn("Cleanup error:", cleanupErr);
+    }
+    
+    // Final fallback: Return empty text
+    res.json({ 
+      text: "",
+      error: "Transcription temporarily unavailable",
+      fallback: true
+    });
+  }
+});
+
+// Whisper fallback endpoint
+async function transcribeWithWhisper(filePath) {
+  try {
+    const outputPath = filePath + ".wav";
+    
+    // Convert if needed
+    await new Promise((resolve, reject) => {
+      ffmpeg(filePath)
+        .toFormat("wav")
+        .on("end", resolve)
+        .on("error", reject)
+        .save(outputPath);
+    });
+
+    const transcription = await openai.audio.transcriptions.create({
+      file: fs.createReadStream(outputPath),
+      model: "whisper-1",
+      response_format: "verbose_json",
+      language: "en"
+    });
+
+    // Clean up converted file
+    if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
+
+    return {
+      text: transcription.text,
+      language: transcription.language,
+      duration: transcription.duration
+    };
+  } catch (err) {
+    console.error("Whisper transcription error:", err);
+    throw err;
+  }
+}
+
+// Keep Whisper as explicit fallback endpoint
+app.post("/api/stt/whisper", upload.single("audio"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "No audio file uploaded" });
+    }
+    
+    const result = await transcribeWithWhisper(req.file.path);
+    
+    // Clean up original file
+    if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    
+    res.json(result);
+  } catch (err) {
+    console.error("Whisper STT error:", err);
+    
+    // Clean up files on error
+    try {
+      if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      if (req.file && fs.existsSync(req.file.path + ".wav")) fs.unlinkSync(req.file.path + ".wav");
+    } catch (cleanupErr) {
+      console.warn("Cleanup error:", cleanupErr);
+    }
+    
+    res.status(500).json({ error: err.message || "Transcription failed" });
+  }
+});
+
+// AssemblyAI real-time transcription endpoint (if you want to implement real-time later)
+app.post("/api/stt/realtime", async (req, res) => {
+  // This would be for real-time streaming transcription
+  // You can implement this later if needed
+  res.json({ message: "Real-time STT endpoint - implement as needed" });
+});
 
 mongoose.connect('mongodb://localhost:27017/codezilla');
+
+// ... rest of your existing code (translation functions, routes, socket handlers) remains the same ...
 
 // Translation with fallback
 async function translateTextWithFallback(text, targetLang, sourceLang = 'auto') {
@@ -59,15 +259,25 @@ async function translateText(text, targetLang, sourceLang = 'auto') {
         if (sourceLang === targetLang) {
             return { text, translated: false, originalText: text, sourceLang, targetLang };
         }
-        console.log(`Translating: "${text}" from ${sourceLang} to ${targetLang}`);
-        const result = await translate(text, { to: targetLang, from: sourceLang === 'auto' ? undefined : sourceLang });
-        if (!result || !result.text) throw new Error('Invalid translation result');
-        const detectedLang = result.from?.language?.iso || result.from?.language || result.from || sourceLang;
-        console.log(`Translation successful: "${result.text}" (${detectedLang} → ${targetLang})`);
+        
+        console.log(`Translating with Gemini: "${text}" from ${sourceLang} to ${targetLang}`);
+        
+        // Use Gemini for translation
+        const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
+        const prompt = `Translate the following text from ${sourceLang} to ${targetLang}. Only return the translated text, nothing else:
 
-        return { text: result.text, translated: true, originalText: text, sourceLang: detectedLang, targetLang };
+Text: "${text}"
+
+Translation:`;
+        
+        const result = await model.generateContent(prompt);
+        const translatedText = result.response.text().trim();
+        
+        console.log(`Gemini translation successful: "${translatedText}" (${sourceLang} → ${targetLang})`);
+
+        return { text: translatedText, translated: true, originalText: text, sourceLang, targetLang };
     } catch (error) {
-        console.error('Translation error:', error.message);
+        console.error('Gemini translation error:', error.message);
         return { text, translated: false, error: error.message, originalText: text, sourceLang, targetLang };
     }
 }
@@ -98,10 +308,10 @@ async function processMessage(socket, { roomId, text, senderRole }) {
     sender: senderRole,
     senderRole,
     originalText: text,
-    translatedText: null, // or translation.text if you want
-    translated: false,    // will be true if you store translated version
+    translatedText: null,
+    translated: false,
     sourceLang: senderLang,
-    targetLang: null,     // fill if known
+    targetLang: null,
     timestamp
 });
     // Send to everyone in room
@@ -231,8 +441,62 @@ app.post('/api/translate', async (req, res) => {
 // Socket.IO
 io.on("connection", (socket) => {
     console.log('User connected:', socket.id);
+    socket.on("language-change", ({ roomId, language }) => {
+    userLanguages[socket.id] = language;
+    socket.to(roomId).emit("user-language-changed", { socketId: socket.id, language });
+});
+    // WebRTC pass-through
+    socket.on("offer", (data) => {
+        console.log(`=== OFFER RECEIVED ===`);
+        console.log(`Offer from ${socket.id} to ${data.to}`);
+        console.log(`Data:`, data);
+        const targetSocket = io.sockets.sockets.get(data.to);
+        if (targetSocket) {
+            console.log(`Sending offer to target socket ${data.to}`);
+            targetSocket.emit("offer", { ...data, from: socket.id });
+        } else {
+            console.log(`Target socket ${data.to} not found`);
+        }
+    });
+    
+    socket.on("answer", (data) => {
+        console.log(`Answer from ${socket.id} to ${data.to}`);
+        const targetSocket = io.sockets.sockets.get(data.to);
+        if (targetSocket) {
+            targetSocket.emit("answer", { ...data, from: socket.id });
+        } else {
+            console.log(`Target socket ${data.to} not found`);
+        }
+    });
+    
+    socket.on("ice-candidate", (data) => {
+        console.log(`ICE candidate from ${socket.id} to ${data.to}`);
+        const targetSocket = io.sockets.sockets.get(data.to);
+        if (targetSocket) {
+            targetSocket.emit("ice-candidate", { ...data, from: socket.id });
+        } else {
+            console.log(`Target socket ${data.to} not found`);
+        }
+    });
+
+    // Chat message
+    socket.on("chat-message", async ({ roomId, message }) => {
+        let senderRole = roomRoles[roomId]?.doctor === socket.id ? "doctor" :
+                         roomRoles[roomId]?.patient === socket.id ? "patient" : null;
+        if (senderRole) await processMessage(socket, { roomId, text: message, senderRole });
+    });
+
+    // STT message
+    socket.on("stt-message", async ({ text, roomId }) => {
+        let senderRole = roomRoles[roomId]?.doctor === socket.id ? "doctor" :
+                         roomRoles[roomId]?.patient === socket.id ? "patient" : null;
+        if (senderRole) await processMessage(socket, { roomId, text, senderRole });
+    });
 
     socket.on("join-room", (roomId) => {
+        console.log(`=== USER JOINING ROOM ===`);
+        console.log(`User ${socket.id} joining room ${roomId}`);
+        console.log(`Current room roles:`, roomRoles);
         socket.join(roomId);
 
         if (!roomRoles[roomId]) {
@@ -257,7 +521,16 @@ io.on("connection", (socket) => {
         socket.emit("language-assigned", ROLE_LANGUAGES[assignedRole]);
 
         console.log(`User ${socket.id} -> Role: ${assignedRole}, Lang: ${ROLE_LANGUAGES[assignedRole]}`);
+        
+        // Notify other users in the room about the new connection
         socket.to(roomId).emit("user-connected", socket.id);
+        
+        // If there's already another user in the room, notify the new user about them
+        const otherUser = roomRoles[roomId].doctor === socket.id ? roomRoles[roomId].patient : roomRoles[roomId].doctor;
+        if (otherUser) {
+            console.log(`Notifying new user ${socket.id} about existing user ${otherUser}`);
+            socket.emit("user-connected", otherUser);
+        }
 
         // Send message history translated to new user's language
         (async () => {
@@ -273,44 +546,29 @@ io.on("connection", (socket) => {
                 });
             }
         })();
+    });
 
-        // WebRTC pass-through
-        socket.on("offer", (data) => socket.to(roomId).emit("offer", { ...data, from: socket.id }));
-        socket.on("answer", (data) => socket.to(roomId).emit("answer", { ...data, from: socket.id }));
-        socket.on("ice-candidate", (data) => socket.to(roomId).emit("ice-candidate", data));
-
-        // Chat message
-        socket.on("chat-message", async ({ roomId, message }) => {
-            let senderRole = roomRoles[roomId]?.doctor === socket.id ? "doctor" :
-                             roomRoles[roomId]?.patient === socket.id ? "patient" : null;
-            if (senderRole) await processMessage(socket, { roomId, text: message, senderRole });
-        });
-
-        // STT message
-        socket.on("stt-message", async ({ text, roomId }) => {
-            let senderRole = roomRoles[roomId]?.doctor === socket.id ? "doctor" :
-                             roomRoles[roomId]?.patient === socket.id ? "patient" : null;
-            if (senderRole) await processMessage(socket, { roomId, text, senderRole });
-        });
-
-        socket.on("disconnect", () => {
-            console.log('User disconnected:', socket.id);
-            for (const roomId in roomRoles) {
-                if (roomRoles[roomId].doctor === socket.id) roomRoles[roomId].doctor = null;
-                if (roomRoles[roomId].patient === socket.id) roomRoles[roomId].patient = null;
-                if (!roomRoles[roomId].doctor && !roomRoles[roomId].patient) {
-                    delete roomRoles[roomId];
-                    delete roomMessages[roomId];
-                }
+    socket.on("disconnect", () => {
+        console.log('User disconnected:', socket.id);
+        for (const roomId in roomRoles) {
+            if (roomRoles[roomId].doctor === socket.id) roomRoles[roomId].doctor = null;
+            if (roomRoles[roomId].patient === socket.id) roomRoles[roomId].patient = null;
+            if (!roomRoles[roomId].doctor && !roomRoles[roomId].patient) {
+                delete roomRoles[roomId];
+                delete roomMessages[roomId];
             }
-            delete userLanguages[socket.id];
-            socket.broadcast.emit("user-disconnected", socket.id);
-        });
+        }
+        delete userLanguages[socket.id];
+        socket.broadcast.emit("user-disconnected", socket.id);
     });
 });
-
+// Sign language route
+app.get("/signroom/:roomId", (req, res) => {
+    res.render("signroom", { roomId: req.params.roomId });
+});
 server.listen(3000, () => {
     console.log("Server running at http://localhost:3000");
     console.log("Doctor language: English (en)");
-    console.log("Patient language: Hindi (hi)");
+    console.log("Patient language: Any");
+    console.log("Using Assembly for speech-to-text");
 });

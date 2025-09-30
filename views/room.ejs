@@ -376,6 +376,25 @@
             border-bottom: 5px solid transparent;
         }
 
+        /* Translation indicators */
+        .translation-indicator {
+            font-size: 0.75rem;
+            padding: 2px 6px;
+            border-radius: 3px;
+            margin-left: 8px;
+            font-weight: 500;
+        }
+
+        .translation-indicator.original {
+            background: rgba(59, 130, 246, 0.2);
+            color: #3b82f6;
+        }
+
+        .translation-indicator.translated {
+            background: rgba(16, 185, 129, 0.2);
+            color: #10b981;
+        }
+
         /* Footer */
         .footer {
             background: var(--text-dark);
@@ -484,15 +503,27 @@
             <video id="remoteVideo" autoplay playsinline></video>
         </div>
         <section class="transcription-section">
-            <h3 class="transcription-title">Doctor’s Live Transcription</h3>
+            <h3 class="transcription-title">Doctor's Live Transcription</h3>
             <button id="recordBtn">
                 <i class="fas fa-microphone"></i>
                 Start Recording
             </button>
-            <textarea id="transcript" placeholder="Transcript will appear here..." readonly></textarea>
+            <textarea id="transcript" placeholder="Transcript will appear here or type your message manually..."></textarea>
             <button id="sendMsgBtn">
                 <i class="fas fa-paper-plane"></i>
                 Send as Message
+            </button>
+            <button id="testBtn" style="background: #10b981; margin-top: 10px;">
+                <i class="fas fa-bug"></i>
+                Test Connection
+            </button>
+            <button id="speechBtn" style="background: #3b82f6; margin-top: 10px;">
+                <i class="fas fa-microphone-alt"></i>
+                Free Speech Recognition
+            </button>
+            <button id="elevenLabsBtn" style="background: #8b5cf6; margin-top: 10px;">
+                <i class="fas fa-robot"></i>
+                11 Labs STT
             </button>
         </section>
         <div id="chatBox"></div>
@@ -552,7 +583,7 @@
             }
         });
 
-        const ROOM_ID = "<%= roomId %>";
+        window.ROOM_ID = "<%= roomId %>";
     </script>
     <script src="/socket.io/socket.io.js"></script>
     <script src="/client.js"></script>
